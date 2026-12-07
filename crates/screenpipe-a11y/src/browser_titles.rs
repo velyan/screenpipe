@@ -110,23 +110,75 @@ fn strip_chromium_group_suffix(title: &str) -> &str {
     title
 }
 
+const TITLE_SEPARATORS: [&str; 3] = [" - ", " — ", " – "];
+
+/// Drop a trailing ` - <application>`, or ` - <application> – <profile>`.
+///
+/// With more than one profile open, Chrome ends a window's AX title with the
+/// profile name after its own, as in `Page - Google Chrome – Work`, while
+/// CGWindow still reports only `Page`. The profile is accepted only as one
+/// final segment, so a title with more parts after the application name stays
+/// unmatched rather than losing part of the page title.
+fn strip_application_and_profile_suffix<'a>(title: &'a str, application_name: &str) -> &'a str {
+    let without_application = strip_application_suffix(title, Some(application_name));
+    if without_application.len() != title.len() {
+        return without_application;
+    }
+
+    let application_name = application_name.trim();
+    if application_name.is_empty() {
+        return title;
+    }
+
+    // ASCII lowercasing keeps byte offsets, so a match in `lowered` indexes
+    // the same position in `title`.
+    let lowered = title.to_ascii_lowercase();
+    let application_name = application_name.to_ascii_lowercase();
+    for separator in TITLE_SEPARATORS {
+        let needle = format!("{separator}{application_name}");
+        let Some(start) = lowered.rfind(&needle) else {
+            continue;
+        };
+        let Some(tail) = title.get(start + needle.len()..) else {
+            continue;
+        };
+        let Some(profile) = TITLE_SEPARATORS
+            .iter()
+            .find_map(|profile_separator| tail.strip_prefix(profile_separator))
+        else {
+            continue;
+        };
+        let profile = profile.trim();
+        if !profile.is_empty()
+            && !TITLE_SEPARATORS
+                .iter()
+                .any(|profile_separator| profile.contains(profile_separator))
+        {
+            return title.get(..start).unwrap_or(title).trim_end();
+        }
+    }
+
+    title
+}
+
 /// Match the same native browser window as reported by CGWindow and AX.
 ///
-/// Chrome appends its tab-group label and application name to the AX window
-/// title while CGWindow reports only the page title. Strip only those known,
-/// structured suffixes and retain exact comparison for the page-title portion.
+/// Chrome appends its tab-group label, application name, and (with more than
+/// one profile open) profile name to the AX window title while CGWindow
+/// reports only the page title. Strip only those known, structured suffixes
+/// and retain exact comparison for the page-title portion.
 pub fn native_window_titles_match(
     cg_window_title: &str,
     ax_window_title: &str,
     application_name: &str,
 ) -> bool {
-    let cg = strip_chromium_group_suffix(strip_application_suffix(
+    let cg = strip_chromium_group_suffix(strip_application_and_profile_suffix(
         strip_title_badge(cg_window_title),
-        Some(application_name),
+        application_name,
     ));
-    let ax = strip_chromium_group_suffix(strip_application_suffix(
+    let ax = strip_chromium_group_suffix(strip_application_and_profile_suffix(
         strip_title_badge(ax_window_title),
-        Some(application_name),
+        application_name,
     ));
     !cg.is_empty() && !ax.is_empty() && cg.eq_ignore_ascii_case(ax)
 }
@@ -206,6 +258,59 @@ mod tests {
         assert!(!native_window_titles_match(
             "Example Domain",
             "Different Domain – Part of group Example Workspace - Google Chrome",
+            "Google Chrome",
+        ));
+    }
+
+    #[test]
+    fn matches_chrome_cg_and_ax_titles_with_profile_suffix() {
+        assert!(native_window_titles_match(
+            "Example Domain",
+            "Example Domain - Google Chrome – Example Profile",
+            "Google Chrome",
+        ));
+        assert!(native_window_titles_match(
+            "Example Domain",
+            "Example Domain - Google Chrome - Example Profile",
+            "Google Chrome",
+        ));
+        assert!(native_window_titles_match(
+            "Example Domain - Google Chrome – Example Profile",
+            "example domain",
+            "Google Chrome",
+        ));
+        assert!(native_window_titles_match(
+            "(3) Example Domain",
+            "Example Domain – Part of group Example Workspace - Google Chrome – Example Profile",
+            "Google Chrome",
+        ));
+    }
+
+    #[test]
+    fn profile_suffix_never_widens_the_page_title_match() {
+        assert!(!native_window_titles_match(
+            "Example Domain",
+            "Different Domain - Google Chrome – Example Profile",
+            "Google Chrome",
+        ));
+        assert!(!native_window_titles_match(
+            "Example Domain",
+            "Example Domain - Google Chrome – Example Profile – Extra",
+            "Google Chrome",
+        ));
+        assert!(!native_window_titles_match(
+            "Example Domain",
+            "Example Domain - Google Chrome –",
+            "Google Chrome",
+        ));
+        assert!(!native_window_titles_match(
+            "Example Domain",
+            "Example Domain - Microsoft Edge – Example Profile",
+            "Google Chrome",
+        ));
+        assert!(!native_window_titles_match(
+            "Example",
+            "Example - Google Chrome Notes – Example Profile",
             "Google Chrome",
         ));
     }
