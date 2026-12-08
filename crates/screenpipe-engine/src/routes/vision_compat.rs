@@ -56,6 +56,11 @@ const MIN_ACTIVE_WINDOW_AX_TIMEOUT_MS: u64 = 100;
 const MAX_ACTIVE_WINDOW_AX_TIMEOUT_MS: u64 = 5_000;
 const MIN_ACTIVE_WINDOW_AX_MAX_NODES: u64 = 500;
 const MAX_ACTIVE_WINDOW_AX_MAX_NODES: u64 = 50_000;
+/// A walk at the largest node budget is a client asking for the whole window
+/// (Moya's explicit Ask read, or the retry of a truncated walk). It keeps the
+/// window's text up to this size instead of silently dropping its end. Smaller
+/// walks, such as the passive live-context loop, keep the walker's 50 KB cap.
+const ACTIVE_WINDOW_AX_MAX_TEXT_BYTES: usize = 400_000;
 const TARGET_WINDOW_IDENTITY_MISMATCH_REASON: &str = "target_window_identity_mismatch";
 const TARGET_WINDOW_NOT_FOUND_REASON: &str = "target_window_not_found";
 const EXACT_TARGET_UNKNOWN_MONITOR_ID: u32 = 0;
@@ -1068,6 +1073,13 @@ fn apply_active_window_walk_budget(
 
     config.walk_timeout_override = Some(std::time::Duration::from_millis(timeout_ms));
     config.max_nodes_override = usize::try_from(max_nodes).ok();
+    keep_whole_window_text_for_full_walks(config, max_nodes);
+}
+
+fn keep_whole_window_text_for_full_walks(config: &mut TreeWalkerConfig, max_nodes: u64) {
+    if max_nodes >= MAX_ACTIVE_WINDOW_AX_MAX_NODES {
+        config.max_text_length = config.max_text_length.max(ACTIVE_WINDOW_AX_MAX_TEXT_BYTES);
+    }
 }
 
 fn active_window_walk_budget_values(req: &CaptureActiveWindowRequest) -> (u64, u64) {
@@ -1115,6 +1127,7 @@ fn expand_active_window_walk_budget_for_retry(
         timeout_ms.max(retry_timeout_ms),
     ));
     config.max_nodes_override = usize::try_from(max_nodes.max(retry_max_nodes)).ok();
+    keep_whole_window_text_for_full_walks(config, max_nodes.max(retry_max_nodes));
     true
 }
 
@@ -1258,11 +1271,18 @@ fn verified_tree_response_identity(
         .app_name
         .trim()
         .eq_ignore_ascii_case(exact_target.app_name.trim());
-    let title_matches = screenpipe_a11y::browser_titles::native_window_titles_match(
-        &exact_target.window_name,
-        &tree_snapshot.window_name,
-        &exact_target.app_name,
-    );
+    // A window the window list leaves untitled (such as Word's start screen)
+    // has no title to compare. The walker accepts it only after the window
+    // server names the exact target, so require that same id here.
+    let untitled_target_confirmed = exact_target.window_name.trim().is_empty()
+        && exact_target.window_id.is_some()
+        && tree_snapshot.window_id == exact_target.window_id;
+    let title_matches = untitled_target_confirmed
+        || screenpipe_a11y::browser_titles::native_window_titles_match(
+            &exact_target.window_name,
+            &tree_snapshot.window_name,
+            &exact_target.app_name,
+        );
     let window_id_matches = tree_snapshot
         .window_id
         .is_none_or(|window_id| Some(window_id) == exact_target.window_id);
@@ -2610,6 +2630,8 @@ mod tests {
             config.max_nodes_override,
             Some(DEFAULT_ACTIVE_WINDOW_AX_MAX_NODES as usize)
         );
+        // A default walk keeps the walker's own text cap.
+        assert_eq!(config.max_text_length, TreeWalkerConfig::default().max_text_length);
 
         let mut config = TreeWalkerConfig::default();
         let req = CaptureActiveWindowRequest {
@@ -2628,6 +2650,9 @@ mod tests {
             config.max_nodes_override,
             Some(MAX_ACTIVE_WINDOW_AX_MAX_NODES as usize)
         );
+        // The largest walk keeps the whole window's text.
+        assert_eq!(config.max_text_length, ACTIVE_WINDOW_AX_MAX_TEXT_BYTES);
+        assert!(ACTIVE_WINDOW_AX_MAX_TEXT_BYTES > TreeWalkerConfig::default().max_text_length);
     }
 
     #[test]
@@ -2659,6 +2684,8 @@ mod tests {
             config.max_nodes_override,
             Some(RETRY_ACTIVE_WINDOW_AX_MAX_NODES as usize)
         );
+        // The retry is a full walk, so it keeps the whole window's text.
+        assert_eq!(config.max_text_length, ACTIVE_WINDOW_AX_MAX_TEXT_BYTES);
 
         let mut config = TreeWalkerConfig::default();
         let req = CaptureActiveWindowRequest {
@@ -2698,6 +2725,73 @@ mod tests {
         ));
         assert_eq!(config.walk_timeout_override, None);
         assert_eq!(config.max_nodes_override, None);
+    }
+
+    #[test]
+    fn untitled_target_window_identity_needs_the_confirmed_window_server_id() {
+        let text = "Example start screen";
+        let snapshot = TreeSnapshot {
+            app_name: "Example Writer".to_string(),
+            window_name: "Example Document Gallery".to_string(),
+            window_id: Some(31),
+            process_id: Some(42),
+            window_bounds: Some(WindowBounds {
+                x: 10.0,
+                y: 20.0,
+                width: 1082.0,
+                height: 764.0,
+            }),
+            text_content: text.to_string(),
+            nodes: Vec::new(),
+            focused_element: None,
+            browser_url: None,
+            document_path: None,
+            timestamp: Utc::now(),
+            node_count: 12,
+            walk_duration: std::time::Duration::from_millis(40),
+            content_hash: TreeSnapshot::compute_hash(text),
+            simhash: TreeSnapshot::compute_simhash(text),
+            truncated: false,
+            truncation_reason: screenpipe_a11y::tree::TruncationReason::None,
+            max_depth_reached: 6,
+        };
+        let untitled_target = FocusedWindowTarget {
+            process_id: 42,
+            app_name: "Example Writer".to_string(),
+            window_name: String::new(),
+            window_id: Some(31),
+            bounds: Rect {
+                x: 10,
+                y: 20,
+                width: 1082,
+                height: 764,
+            },
+        };
+        assert!(verified_tree_response_identity(&snapshot, Some(&untitled_target)).is_ok());
+
+        let mut unconfirmed = snapshot.clone();
+        unconfirmed.window_id = None;
+        assert_eq!(
+            verified_tree_response_identity(&unconfirmed, Some(&untitled_target)).err(),
+            Some(TARGET_WINDOW_IDENTITY_MISMATCH_REASON)
+        );
+
+        let mut other_window = snapshot.clone();
+        other_window.window_id = Some(99);
+        assert_eq!(
+            verified_tree_response_identity(&other_window, Some(&untitled_target)).err(),
+            Some(TARGET_WINDOW_IDENTITY_MISMATCH_REASON)
+        );
+
+        // A titled target still needs its title, even when the ids agree.
+        let titled_target = FocusedWindowTarget {
+            window_name: "Example Report".to_string(),
+            ..untitled_target.clone()
+        };
+        assert_eq!(
+            verified_tree_response_identity(&snapshot, Some(&titled_target)).err(),
+            Some(TARGET_WINDOW_IDENTITY_MISMATCH_REASON)
+        );
     }
 
     #[test]

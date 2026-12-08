@@ -369,6 +369,7 @@ fn focused_window_still_matches(
     app: &ax::UiElement,
     expected_title: &str,
     expected_window_id: Option<u32>,
+    expected_window_server_id: Option<u32>,
 ) -> bool {
     let Ok(window_value) = app.attr_value(ax::attr::focused_window()) else {
         return false;
@@ -382,6 +383,11 @@ fn focused_window_still_matches(
     };
     if !crate::browser_titles::titles_match(expected_title, &current_title, None) {
         return false;
+    }
+    if let Some(expected) = expected_window_server_id {
+        if window_server_id(current_window) != Some(expected) {
+            return false;
+        }
     }
 
     match expected_window_id {
@@ -653,17 +659,24 @@ impl MacosTreeWalker {
         if !target_bounds_match {
             return Ok(TreeWalkResult::NotFound);
         }
+        // Set only for a window the window list leaves untitled, once the
+        // window server confirms it is the exact target. Revalidation then
+        // checks the same window server id instead of trusting the AX title.
+        let mut confirmed_window_server_id = None;
         if let Some(expected_window_id) = self.config.target_window_id {
-            match window_id {
-                Some(actual_window_id) if actual_window_id != expected_window_id => {
-                    return Ok(TreeWalkResult::NotFound);
-                }
-                // Chromium frequently omits AXWindowNumber. In that case the
-                // exact normalized CG/AX title bracket remains mandatory.
-                None if target_title_matches != Some(true) => {
-                    return Ok(TreeWalkResult::NotFound);
-                }
-                _ => {}
+            let server_id = (window_id.is_none() && target_title_matches.is_none())
+                .then(|| window_server_id(window))
+                .flatten();
+            if !focused_window_is_exact_target(
+                expected_window_id,
+                window_id,
+                target_title_matches,
+                server_id,
+            ) {
+                return Ok(TreeWalkResult::NotFound);
+            }
+            if window_id.is_none() && target_title_matches.is_none() {
+                confirmed_window_server_id = server_id;
             }
         }
 
@@ -798,7 +811,12 @@ impl MacosTreeWalker {
             if let Some(before) = ax_document_url_before.as_ref() {
                 let after = extract_ax_document_url(window);
                 (after.as_ref() == Some(before)
-                    && focused_window_still_matches(&ax_app, &window_name, window_id))
+                    && focused_window_still_matches(
+                        &ax_app,
+                        &window_name,
+                        window_id,
+                        confirmed_window_server_id,
+                    ))
                 .then(|| before.clone())
             } else {
                 match browser_observation_before.as_ref() {
@@ -807,15 +825,25 @@ impl MacosTreeWalker {
                         | BrowserTabObservationLookup::Unavailable,
                     ) => {
                         let fallback = extract_browser_url(window, &app_name, pid, &window_name);
-                        focused_window_still_matches(&ax_app, &window_name, window_id)
-                            .then_some(fallback)
-                            .flatten()
+                        focused_window_still_matches(
+                            &ax_app,
+                            &window_name,
+                            window_id,
+                            confirmed_window_server_id,
+                        )
+                        .then_some(fallback)
+                        .flatten()
                     }
                     Some(before @ BrowserTabObservationLookup::Found(_)) => {
                         let after = observe_browser_tab_fresh(&app_name, pid, &window_name);
-                        focused_window_still_matches(&ax_app, &window_name, window_id)
-                            .then(|| stable_browser_url(before, &after))
-                            .flatten()
+                        focused_window_still_matches(
+                            &ax_app,
+                            &window_name,
+                            window_id,
+                            confirmed_window_server_id,
+                        )
+                        .then(|| stable_browser_url(before, &after))
+                        .flatten()
                     }
                     _ => None,
                 }
@@ -840,7 +868,12 @@ impl MacosTreeWalker {
         // A tab or window transition must fail closed rather than returning a
         // body that was captured under a stale caller-provided identity.
         if self.config.target_process_id.is_some()
-            && !focused_window_still_matches(&ax_app, &window_name, window_id)
+            && !focused_window_still_matches(
+                &ax_app,
+                &window_name,
+                window_id,
+                confirmed_window_server_id,
+            )
         {
             return Ok(TreeWalkResult::NotFound);
         }
@@ -859,7 +892,7 @@ impl MacosTreeWalker {
         Ok(TreeWalkResult::Found(TreeSnapshot {
             app_name,
             window_name,
-            window_id,
+            window_id: window_id.or(confirmed_window_server_id),
             process_id: u32::try_from(pid).ok(),
             window_bounds,
             text_content,
@@ -916,6 +949,11 @@ struct WalkState {
     line_max_calls_per_node: usize,
     /// Multi-line safety factor — same field as `TreeWalkerConfig::line_bounds_min_height_ratio`.
     line_min_height_ratio: f32,
+    /// Short direct values of the enclosing groups on the current path. A
+    /// child that only repeats its nearest group's value is not added again:
+    /// Safari list items carry the row text on the group and again, with
+    /// the bullet, on the child.
+    group_value_context: Vec<String>,
 }
 
 impl WalkState {
@@ -956,6 +994,7 @@ impl WalkState {
             },
             line_max_calls_per_node: config.line_bounds_max_calls_per_node,
             line_min_height_ratio: config.line_bounds_min_height_ratio,
+            group_value_context: Vec::new(),
         }
     }
 
@@ -1065,6 +1104,8 @@ fn walk_element(elem: &ax::UiElement, depth: usize, state: &mut WalkState) {
         return;
     }
 
+    let mut pushed_group_value = false;
+
     // Extract text from this element
     if should_extract_text(&role_str) {
         extract_text(elem, &role_str, depth, state);
@@ -1092,6 +1133,7 @@ fn walk_element(elem: &ax::UiElement, depth: usize, state: &mut WalkState) {
         if let Some(val) = get_string_attr(elem, ax::attr::value()) {
             if !val.is_empty() {
                 append_text(&mut state.text_buffer, &val);
+                pushed_group_value = push_group_value_context(&mut state.group_value_context, &val);
             }
         }
     } else if role_str == "AXGroup" {
@@ -1099,25 +1141,77 @@ fn walk_element(elem: &ax::UiElement, depth: usize, state: &mut WalkState) {
         if let Some(val) = get_string_attr(elem, ax::attr::value()) {
             if !val.is_empty() {
                 append_text(&mut state.text_buffer, &val);
+                pushed_group_value = push_group_value_context(&mut state.group_value_context, &val);
             }
         }
     }
 
-    if state.should_stop() {
+    if !state.should_stop() {
+        // Recurse into children
+        let children = elem.children();
+        if let Ok(children) = children {
+            for i in 0..children.len() {
+                if state.should_stop() {
+                    break;
+                }
+                let child = &children[i];
+                walk_element(child, depth + 1, state);
+            }
+        }
+    }
+
+    if pushed_group_value {
+        state.group_value_context.pop();
+    }
+}
+
+/// Group values longer than this never take part in de-duplication, so a
+/// page-sized value cannot make every descendant pay for a long search.
+const MAX_GROUP_VALUE_CONTEXT_BYTES: usize = 4_096;
+
+/// Remember a group's short direct value for its subtree. Returns whether a
+/// value was pushed, so the caller pops it after the children.
+fn push_group_value_context(context: &mut Vec<String>, value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_GROUP_VALUE_CONTEXT_BYTES {
+        return false;
+    }
+    context.push(trimmed.to_string());
+    true
+}
+
+/// A list marker a child may add around its group's text: a bullet, a
+/// number such as "12.", or punctuation. Never letters.
+const MAX_LIST_MARKER_CHARS: usize = 8;
+
+/// Whether `text` only repeats the nearest enclosing group's value: the group
+/// already holds it, or it is the group's text plus a short list marker.
+fn repeats_enclosing_group_value(context: &[String], text: &str) -> bool {
+    let trimmed = text.trim();
+    let Some(group) = context.last() else {
+        return false;
+    };
+    if trimmed.is_empty() {
+        return false;
+    }
+    if group.contains(trimmed) {
+        return true;
+    }
+    if !trimmed.contains(group.as_str()) {
+        return false;
+    }
+    let marker = trimmed.replacen(group.as_str(), "", 1);
+    marker.chars().count() <= MAX_LIST_MARKER_CHARS
+        && !marker.chars().any(char::is_alphabetic)
+}
+
+/// Append a node's static text, title or description unless its nearest
+/// enclosing group already carried it. Input values never go through here.
+fn append_node_text(state: &mut WalkState, text: &str) {
+    if repeats_enclosing_group_value(&state.group_value_context, text) {
         return;
     }
-
-    // Recurse into children
-    let children = elem.children();
-    if let Ok(children) = children {
-        for i in 0..children.len() {
-            if state.should_stop() {
-                break;
-            }
-            let child = &children[i];
-            walk_element(child, depth + 1, state);
-        }
-    }
+    append_text(&mut state.text_buffer, text);
 }
 
 /// Extract text attributes from an element, append to the buffer, and collect a structured node.
@@ -1160,7 +1254,7 @@ fn extract_text(elem: &ax::UiElement, role_str: &str, depth: usize, state: &mut 
     if role_str == "AXStaticText" {
         if let Some(val) = get_string_attr(elem, ax::attr::value()) {
             if !val.is_empty() {
-                append_text(&mut state.text_buffer, &val);
+                append_node_text(state, &val);
                 let trimmed = val.trim().to_string();
                 let mut node = AccessibilityTreeNode::new(
                     role_str.to_string(),
@@ -1180,7 +1274,7 @@ fn extract_text(elem: &ax::UiElement, role_str: &str, depth: usize, state: &mut 
     // Fall back to title
     if let Some(title) = get_string_attr(elem, ax::attr::title()) {
         if !title.is_empty() {
-            append_text(&mut state.text_buffer, &title);
+            append_node_text(state, &title);
             let mut node = AccessibilityTreeNode::new(
                 role_str.to_string(),
                 title.trim().to_string(),
@@ -1197,7 +1291,7 @@ fn extract_text(elem: &ax::UiElement, role_str: &str, depth: usize, state: &mut 
     // Fall back to description
     if let Some(desc) = get_string_attr(elem, ax::attr::desc()) {
         if !desc.is_empty() {
-            append_text(&mut state.text_buffer, &desc);
+            append_node_text(state, &desc);
             let mut node = AccessibilityTreeNode::new(
                 role_str.to_string(),
                 desc.trim().to_string(),
@@ -1242,6 +1336,47 @@ fn get_element_frame(elem: &ax::UiElement) -> Option<(f64, f64, f64, f64)> {
         }
     })?;
     Some((pos.0, pos.1, size.0, size.1))
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    // Undocumented but long-stable HIServices call that names the window
+    // server window behind an accessibility window. Window managers such as
+    // yabai and Hammerspoon rely on it because most apps never expose
+    // AXWindowNumber.
+    fn _AXUIElementGetWindow(element: *const std::ffi::c_void, window_id: *mut u32) -> i32;
+}
+
+/// The window server (CG) id of an accessibility window, or `None` when the
+/// lookup fails.
+fn window_server_id(window: &ax::UiElement) -> Option<u32> {
+    let mut window_id = 0u32;
+    let status = unsafe {
+        _AXUIElementGetWindow(
+            window as *const ax::UiElement as *const std::ffi::c_void,
+            &mut window_id,
+        )
+    };
+    (status == 0 && window_id != 0).then_some(window_id)
+}
+
+/// Whether the focused AX window is the caller's exact target window.
+///
+/// AXWindowNumber decides when the app exposes it. Most apps do not, so the
+/// normalized CG/AX title must match instead. A window the window list leaves
+/// untitled (`target_title_matches == None`, such as Word's start screen) has
+/// no title to compare: it must name the same window server window instead.
+fn focused_window_is_exact_target(
+    expected_window_id: u32,
+    ax_window_number: Option<u32>,
+    target_title_matches: Option<bool>,
+    window_server_id: Option<u32>,
+) -> bool {
+    match (ax_window_number, target_title_matches) {
+        (Some(actual), _) => actual == expected_window_id,
+        (None, Some(matches)) => matches,
+        (None, None) => window_server_id == Some(expected_window_id),
+    }
 }
 
 fn get_u32_attr_by_name(elem: &ax::UiElement, name: &str) -> Option<u32> {
@@ -1501,6 +1636,54 @@ mod tests {
     use super::*;
 
     #[test]
+    fn child_that_only_repeats_its_group_value_is_not_added_again() {
+        let mut context = Vec::new();
+        // Safari's shape: the group holds the bare row, the child adds the bullet.
+        assert!(push_group_value_context(
+            &mut context,
+            "  Example list row 0001: synthetic item  "
+        ));
+        assert!(repeats_enclosing_group_value(
+            &context,
+            "• Example list row 0001: synthetic item"
+        ));
+        assert!(repeats_enclosing_group_value(
+            &context,
+            "12. Example list row 0001: synthetic item"
+        ));
+        // A child the group already holds whole.
+        assert!(repeats_enclosing_group_value(&context, "Example list row 0001"));
+        // A child that adds words, or a different row, stays.
+        assert!(!repeats_enclosing_group_value(
+            &context,
+            "Example list row 0001: synthetic item and Example detail"
+        ));
+        assert!(!repeats_enclosing_group_value(
+            &context,
+            "Go Example list row 0001: synthetic item"
+        ));
+        assert!(!repeats_enclosing_group_value(&context, "Example list row 0002"));
+        assert!(!repeats_enclosing_group_value(&context, "   "));
+        context.pop();
+        assert!(!repeats_enclosing_group_value(
+            &context,
+            "• Example list row 0001: synthetic item"
+        ));
+    }
+
+    #[test]
+    fn only_the_nearest_short_group_value_takes_part() {
+        let mut context = Vec::new();
+        assert!(push_group_value_context(&mut context, "Example outer group with Example cell"));
+        assert!(push_group_value_context(&mut context, "Example inner group"));
+        // Only the nearest group counts, so sibling cells and outer text stay.
+        assert!(!repeats_enclosing_group_value(&context, "Example cell"));
+        assert!(!push_group_value_context(&mut context, ""));
+        let long_value = "Example ".repeat(MAX_GROUP_VALUE_CONTEXT_BYTES);
+        assert!(!push_group_value_context(&mut context, &long_value));
+        assert_eq!(context.len(), 2);
+    }
+    #[test]
     fn test_should_skip_role() {
         assert!(should_skip_role("AXScrollBar"));
         assert!(should_skip_role("AXImage"));
@@ -1730,5 +1913,31 @@ mod tests {
             Some((110.0, 200.0, 800.0, 600.0)),
             Some(&expected)
         ));
+    }
+
+    #[test]
+    fn untitled_window_exact_target_identity_needs_the_window_server_id() {
+        // AXWindowNumber decides when the app exposes it.
+        assert!(focused_window_is_exact_target(31, Some(31), None, None));
+        assert!(!focused_window_is_exact_target(
+            31,
+            Some(7),
+            Some(true),
+            Some(31)
+        ));
+        // Without it, a titled target needs its title to match. The window
+        // server id never stands in for a mismatched title.
+        assert!(focused_window_is_exact_target(31, None, Some(true), None));
+        assert!(!focused_window_is_exact_target(
+            31,
+            None,
+            Some(false),
+            Some(31)
+        ));
+        // A target the window list leaves untitled must be the same window
+        // server window.
+        assert!(focused_window_is_exact_target(31, None, None, Some(31)));
+        assert!(!focused_window_is_exact_target(31, None, None, Some(7)));
+        assert!(!focused_window_is_exact_target(31, None, None, None));
     }
 }
